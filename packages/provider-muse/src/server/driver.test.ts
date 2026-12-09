@@ -47,7 +47,7 @@ const layerTest = TestProviderHost.layer({
   ),
 );
 
-function nativeHost() {
+function nativeHost(usageRefresh: Record<string, unknown> = {}) {
   let notify: Parameters<sdk.MuseSdkHost["connection"]["onNotification"]>[0] = () => {};
   let close!: () => void;
   const closed = new Promise<void>((resolve) => {
@@ -74,7 +74,9 @@ function nativeHost() {
                   },
                 ],
               }
-            : {},
+            : method === "usage/refresh"
+              ? usageRefresh
+              : {},
       command: async (_method, params) => ({
         session: { sessionId: params.sessionId, modelId: "muse-wonder-1.0", activeTurnId: null },
         history: { items: [] },
@@ -99,51 +101,60 @@ function nativeHost() {
   };
 }
 
+/** A Muse instance whose `muse serve` hosts are `nativeHost` fakes. */
+const makeInstance = Effect.fnUntraced(function* (usageRefresh?: Record<string, unknown>) {
+  const hosts: ReturnType<typeof nativeHost>[] = [];
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const spawn = vi.spyOn(spawner, "spawn").mockImplementation(() =>
+    Effect.succeed(
+      ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+        exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+        isRunning: Effect.succeed(false),
+        kill: () => Effect.void,
+        unref: Effect.succeed(Effect.void),
+        stdin: Sink.drain,
+        stdout: Stream.encodeText(Stream.make("muse 1.0.3-R2198.1")),
+        stderr: Stream.empty,
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+      }),
+    ),
+  );
+  const createHost: typeof sdk.createMuseSdkHost = async () => {
+    const fake = nativeHost(usageRefresh);
+    hosts.push(fake);
+    return fake.host;
+  };
+  const original = (yield* Effect.promise(() => vi.importActual<typeof sdk>("./sdk.ts")))
+    .createMuseSdkHostEffect;
+  const hostEffect = vi
+    .spyOn(sdk, "createMuseSdkHostEffect")
+    .mockImplementation((options) => original(options, createHost));
+  const host = vi.spyOn(sdk, "createMuseSdkHost").mockImplementation(createHost);
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => [spawn, hostEffect, host].forEach((mock) => mock.mockRestore())),
+  );
+  const instanceId = ProviderInstanceId.make("muse-test");
+  const instance = yield* MuseDriver.create({
+    instanceId,
+    displayName: "Muse test",
+    enabled: true,
+    environment: [],
+    config: { ...MuseDriver.defaultConfig(), binaryPath: process.execPath },
+  });
+  yield* Stream.take(instance.snapshot.streamChanges, 1).pipe(Stream.runDrain);
+  return { instance, instanceId, hosts, spawn };
+});
+
 it.layer(layerTest)("MuseDriver usage", (it) => {
   it.effect(
-    "keeps the newest complete account report across late reports and refresh without probing for usage",
+    "keeps the newest complete account report across late reports and an empty usage refresh",
     () =>
       Effect.gen(function* () {
-        const hosts: ReturnType<typeof nativeHost>[] = [];
-        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        using spawn = vi.spyOn(spawner, "spawn").mockImplementation(() =>
-          Effect.succeed(
-            ChildProcessSpawner.makeHandle({
-              pid: ChildProcessSpawner.ProcessId(1),
-              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-              exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
-              isRunning: Effect.succeed(false),
-              kill: () => Effect.void,
-              unref: Effect.succeed(Effect.void),
-              stdin: Sink.drain,
-              stdout: Stream.encodeText(Stream.make("muse 1.0.3-R2198.1")),
-              stderr: Stream.empty,
-              all: Stream.empty,
-              getInputFd: () => Sink.drain,
-              getOutputFd: () => Stream.empty,
-            }),
-          ),
-        );
-        const createHost: typeof sdk.createMuseSdkHost = async () => {
-          const fake = nativeHost();
-          hosts.push(fake);
-          return fake.host;
-        };
-        const original = (yield* Effect.promise(() => vi.importActual<typeof sdk>("./sdk.ts")))
-          .createMuseSdkHostEffect;
-        using _hostEffect = vi
-          .spyOn(sdk, "createMuseSdkHostEffect")
-          .mockImplementation((options) => original(options, createHost));
-        using _host = vi.spyOn(sdk, "createMuseSdkHost").mockImplementation(createHost);
-        const instanceId = ProviderInstanceId.make("muse-test");
-        const instance = yield* MuseDriver.create({
-          instanceId,
-          displayName: "Muse test",
-          enabled: true,
-          environment: [],
-          config: { ...MuseDriver.defaultConfig(), binaryPath: process.execPath },
-        });
-        yield* Stream.take(instance.snapshot.streamChanges, 1).pipe(Stream.runDrain);
+        const { instance, instanceId, hosts, spawn } = yield* makeInstance();
         expect((yield* instance.snapshot.getSnapshot).status).toBe("ready");
         expect((yield* instance.snapshot.getSnapshot).usageLimits).toBeUndefined();
         const policy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
@@ -209,9 +220,34 @@ it.layer(layerTest)("MuseDriver usage", (it) => {
         const callsBeforeUsageRefresh = spawn.mock.calls.length;
         yield* instance.snapshot.refreshUsage!();
         expect(spawn.mock.calls.length).toBe(callsBeforeUsageRefresh);
+        expect((yield* instance.snapshot.getSnapshot).usageLimits).toEqual(latest.usageLimits);
         const refreshed = yield* instance.snapshot.refresh;
         expect(refreshed.usageLimits).toEqual(latest.usageLimits);
         expect(refreshed.auth.label).toBe("tier-2");
       }),
+  );
+
+  it.effect("reads account usage after a restart, before any turn runs", () =>
+    Effect.gen(function* () {
+      const { instance } = yield* makeInstance({
+        usage: {
+          window: { usedPercent: 12, windowDurationMins: 300, resetsAtMs: 1791465557000 },
+          weekly: { usedPercent: 8, resetsAtMs: 1791763200000 },
+          observedAtMs: 1791447762610,
+          tier: "27681631238169137",
+        },
+        tierName: "Muse Code Power Usage",
+        subscriptionActive: true,
+      });
+      expect((yield* instance.snapshot.getSnapshot).usageLimits).toBeUndefined();
+      yield* instance.snapshot.refreshUsage!();
+      const snapshot = yield* instance.snapshot.getSnapshot;
+      expect(snapshot.usageLimits?.windows.map((window) => window.usedPercent)).toEqual([12, 8]);
+      expect(snapshot.usageLimits?.checkedAt).toBe("2026-10-08T08:22:42.610Z");
+      expect(vi.mocked(sdk.createMuseSdkHostEffect).mock.lastCall?.[0]).toMatchObject({
+        readOnly: true,
+        experimentalApi: true,
+      });
+    }),
   );
 });

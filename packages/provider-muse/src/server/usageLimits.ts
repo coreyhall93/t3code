@@ -1,8 +1,13 @@
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { clampPercent } from "@t3tools/provider-core/server/usageLimits";
 import type { ProviderUsageLimitsReport } from "@t3tools/provider-core/server/snapshot";
 
-import { LATEST_DATE_MS, type MuseSubscriptionUsage } from "./protocol.ts";
+import type { MuseSettings } from "../settings.ts";
+import { resolveMuseStartupTimeoutMs } from "./modelCatalog.ts";
+import { LATEST_DATE_MS, MuseSubscriptionUsage } from "./protocol.ts";
+import { createMuseSdkHostEffect, MuseSdkError, type MuseSdkHost } from "./sdk.ts";
 
 const isoMillis = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
@@ -63,3 +68,43 @@ export function museUsageLimitResetAt(
   );
   return resets.length > 0 ? isoMillis(Math.max(...resets)) : null;
 }
+
+const decodeUsageRefresh = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    usage: Schema.optional(MuseSubscriptionUsage),
+    tierName: Schema.optional(Schema.String),
+  }),
+);
+
+/**
+ * Reads the account's usage from a short-lived `muse serve`, so the meter survives a T3 restart.
+ * Muse sends nothing until the current window has seen use; that reads as `undefined`.
+ */
+export const readMuseUsageLimits = Effect.fn("readMuseUsageLimits")(function* (
+  settings: MuseSettings,
+  environment: NodeJS.ProcessEnv | undefined,
+  cwd?: string,
+) {
+  const host = yield* Effect.acquireRelease(
+    createMuseSdkHostEffect({
+      binaryPath: settings.binaryPath,
+      ...(environment ? { environment } : {}),
+      ...(cwd ? { cwd } : {}),
+      readOnly: true,
+      experimentalApi: true,
+      startupTimeoutMs: resolveMuseStartupTimeoutMs(environment),
+    }),
+    (host: MuseSdkHost) => Effect.promise(() => host.close()),
+    { interruptible: true },
+  );
+  const result = yield* decodeUsageRefresh(
+    yield* Effect.tryPromise({
+      try: () => host.connection.request("usage/refresh", undefined),
+      catch: (cause) => new MuseSdkError({ operation: "usage/refresh", cause }),
+    }),
+  );
+  return {
+    report: result.usage ? museUsageToLimits(result.usage) : undefined,
+    planName: result.tierName?.trim() || undefined,
+  };
+});

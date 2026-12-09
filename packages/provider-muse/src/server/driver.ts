@@ -3,6 +3,7 @@ import { MuseSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 import * as Path from "effect/Path";
@@ -27,6 +28,8 @@ import { makeUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import { enrichMuseSnapshot, latestMuseVersion, museMaintenance } from "./maintenance.ts";
 import { makeMuseEnvironment } from "./sdk.ts";
 import { museUsageReader } from "./usage.ts";
+import { readMuseUsageLimits } from "./usageLimits.ts";
+import { resolveMuseStartupTimeoutMs } from "./modelCatalog.ts";
 import type * as MuseUsageHome from "./MuseUsageHome.ts";
 import {
   defaultProviderContinuationIdentity,
@@ -108,9 +111,52 @@ export const MuseDriver: ProviderDriver<
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
-    // Only a running CLI reports usage; status probes cannot fetch it.
+    // Live turns push usage; `checkUsageLimits` reads it after a restart, before any turn runs.
     const latestUsage = yield* Ref.make<ProviderUsageLimitsReport | undefined>(undefined);
+    // Only `usage/refresh` names the plan; live reports carry the raw tier id.
+    const planName = yield* Ref.make<string | undefined>(undefined);
     const usagePermit = yield* Semaphore.make(1);
+    /** Run under `usagePermit`; skips a report older than the one held. */
+    const recordUsage = Effect.fn("MuseDriver.recordUsage")(function* (
+      report: ProviderUsageLimitsReport,
+    ) {
+      const previous = yield* Ref.get(latestUsage);
+      if (previous && Date.parse(report.checkedAt) < Date.parse(previous.checkedAt)) {
+        return undefined;
+      }
+      const name = yield* Ref.get(planName);
+      const next = name ? { ...report, authLabel: name } : report;
+      yield* Ref.set(latestUsage, next);
+      return next;
+    });
+    const probeUsage = readMuseUsageLimits(effectiveConfig, processEnvironment, cwd).pipe(
+      Effect.scoped,
+      Effect.timeoutOption(resolveMuseStartupTimeoutMs(processEnvironment) + 4_000),
+      Effect.map(Option.getOrUndefined),
+      // A failed or rate-limited read leaves the last reading in place.
+      Effect.orElseSucceed(() => undefined),
+      Effect.flatMap((probed) =>
+        usagePermit.withPermits(1)(
+          Effect.gen(function* () {
+            if (probed?.planName) yield* Ref.set(planName, probed.planName);
+            if (probed?.report) yield* recordUsage(probed.report);
+            const report = yield* Ref.get(latestUsage);
+            return report
+              ? {
+                  usageLimits: makeUsageLimits({
+                    checkedAt: report.checkedAt,
+                    windows: report.windows,
+                  }),
+                  ...(report.authLabel ? { auth: { label: report.authLabel } } : {}),
+                }
+              : undefined;
+          }),
+        ),
+      ),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
     const withLatestUsage = (provider: ServerProvider) =>
       Ref.get(latestUsage).pipe(
         Effect.map((report): ServerProvider =>
@@ -178,6 +224,7 @@ export const MuseDriver: ProviderDriver<
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       ),
+      checkUsageLimits: probeUsage,
       awaitEnrichmentOnRefresh: true,
       enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
@@ -214,12 +261,11 @@ export const MuseDriver: ProviderDriver<
       continuationRequests,
       onUsageLimits: (report) =>
         usagePermit.withPermits(1)(
-          Effect.gen(function* () {
-            const previous = yield* Ref.get(latestUsage);
-            if (previous && Date.parse(report.checkedAt) < Date.parse(previous.checkedAt)) return;
-            yield* Ref.set(latestUsage, report);
-            yield* snapshot.applyUsageLimits({ ...report, complete: true });
-          }),
+          recordUsage(report).pipe(
+            Effect.flatMap((recorded) =>
+              recorded ? snapshot.applyUsageLimits({ ...recorded, complete: true }) : Effect.void,
+            ),
+          ),
         ),
     });
     const textGeneration = yield* makeMuseTextGeneration(effectiveConfig, {
@@ -233,7 +279,7 @@ export const MuseDriver: ProviderDriver<
       displayName,
       accentColor,
       enabled,
-      snapshot: { ...snapshot, resolveMaintenance, refreshUsage: () => Effect.void },
+      snapshot: { ...snapshot, resolveMaintenance },
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;
